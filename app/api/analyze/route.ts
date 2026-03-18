@@ -1,5 +1,5 @@
 import { NextRequest } from "next/server";
-import Anthropic from "@anthropic-ai/sdk";
+import { AzureOpenAI } from "openai";
 import { buildPrompt, AGENTS, MNA_AGENTS, PERSON_AGENTS } from "@/lib/prompts";
 import { buildEdinetData } from "@/lib/edinet";
 
@@ -51,34 +51,42 @@ export async function POST(req: NextRequest) {
     });
   }
 
-  // Call Anthropic API with streaming
-  const apiKey = process.env.ANTHROPIC_API_KEY;
-  if (!apiKey || apiKey === "your-api-key-here") {
-    return new Response(JSON.stringify({ error: "ANTHROPIC_API_KEY not configured" }), {
-      status: 500,
-      headers: { "Content-Type": "application/json" },
-    });
+  // Call Azure OpenAI API with streaming
+  const apiKey = process.env.AZURE_OPENAI_API_KEY;
+  const endpoint = process.env.AZURE_OPENAI_ENDPOINT;
+  const deployment = process.env.AZURE_OPENAI_DEPLOYMENT ?? "azure-gpt-5";
+
+  if (!apiKey || !endpoint) {
+    return new Response(
+      JSON.stringify({ error: "Azure OpenAI credentials not configured" }),
+      { status: 500, headers: { "Content-Type": "application/json" } }
+    );
   }
 
-  const anthropic = new Anthropic({ apiKey });
+  const client = new AzureOpenAI({
+    apiKey,
+    endpoint,
+    apiVersion: "2025-01-01-preview",
+  });
 
   try {
-    const stream = anthropic.messages.stream({
-      model: "claude-sonnet-4-20250514",
-      max_tokens: 16000,
-      tools: [{ type: "web_search_20250305" } as any],
+    const stream = await client.chat.completions.create({
+      model: deployment,
       messages: [{ role: "user", content: prompt }],
+      max_completion_tokens: 16000,
+      stream: true,
     });
 
     const encoder = new TextEncoder();
     const readable = new ReadableStream({
       async start(controller) {
         try {
-          stream.on("text", (text) => {
-            controller.enqueue(encoder.encode(text));
-          });
-
-          await stream.finalMessage();
+          for await (const chunk of stream) {
+            const delta = chunk.choices[0]?.delta;
+            if (delta?.content) {
+              controller.enqueue(encoder.encode(delta.content));
+            }
+          }
           controller.close();
         } catch (err) {
           controller.enqueue(

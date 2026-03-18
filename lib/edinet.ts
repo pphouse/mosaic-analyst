@@ -30,7 +30,8 @@ export async function fetchCompanyList(): Promise<Array<{ edinetCode: string; na
 
   for (const [filename, file] of Object.entries(zip.files)) {
     if (!filename.endsWith(".csv")) continue;
-    const csvText = await file.async("string");
+    const rawBuffer = await file.async("uint8array");
+    const csvText = new TextDecoder("shift_jis").decode(rawBuffer);
     const lines = csvText.split("\n");
     // Skip meta line (0) and header line (1)
     for (let i = 2; i < lines.length; i++) {
@@ -100,31 +101,43 @@ export async function fetchLatestReport(
   const apiKey = getApiKey();
   const today = new Date();
 
-  for (let daysAgo = 0; daysAgo < 365; daysAgo++) {
-    const d = new Date(today);
-    d.setDate(d.getDate() - daysAgo);
-    const dateStr = d.toISOString().slice(0, 10);
+  // Search in parallel batches of 30 days for speed
+  const BATCH_SIZE = 30;
+  for (let batchStart = 0; batchStart < 365; batchStart += BATCH_SIZE) {
+    const promises: Promise<{ docID: string; filerName: string; docDescription: string } | null>[] = [];
 
-    try {
-      const resp = await fetch(
-        `${EDINET_API_BASE}/documents.json?date=${dateStr}&type=2&Subscription-Key=${apiKey}`,
-        { next: { revalidate: 3600 } }
+    for (let i = batchStart; i < Math.min(batchStart + BATCH_SIZE, 365); i++) {
+      const d = new Date(today);
+      d.setDate(d.getDate() - i);
+      const dateStr = d.toISOString().slice(0, 10);
+
+      promises.push(
+        fetch(
+          `${EDINET_API_BASE}/documents.json?date=${dateStr}&type=2&Subscription-Key=${apiKey}`,
+          { cache: "no-store" }
+        )
+          .then(async (resp) => {
+            if (!resp.ok) return null;
+            const data = await resp.json();
+            const results = data.results || [];
+            for (const doc of results) {
+              if (doc.edinetCode === edinetCode && doc.docTypeCode === "120") {
+                return {
+                  docID: doc.docID as string,
+                  filerName: (doc.filerName || "") as string,
+                  docDescription: (doc.docDescription || "") as string,
+                };
+              }
+            }
+            return null;
+          })
+          .catch(() => null)
       );
-      if (!resp.ok) continue;
-      const data = await resp.json();
-      const results = data.results || [];
-      for (const doc of results) {
-        if (doc.edinetCode === edinetCode && doc.docTypeCode === "120") {
-          return {
-            docID: doc.docID,
-            filerName: doc.filerName || "",
-            docDescription: doc.docDescription || "",
-          };
-        }
-      }
-    } catch {
-      continue;
     }
+
+    const results = await Promise.all(promises);
+    const found = results.find((r) => r !== null);
+    if (found) return found;
   }
   return null;
 }
